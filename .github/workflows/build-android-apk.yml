@@ -18,13 +18,13 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: Accept SDK Licenses and Install API 37
+      - name: Accept SDK Licenses and Install API 37.0
         run: |
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           SDK_BIN="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
           echo "Using SDK_ROOT=$SDK_ROOT"
-          yes | "$SDK_BIN" --licenses > /dev/null || true
-          echo "y" | "$SDK_BIN" --install "platforms;android-37" "build-tools;37.0.0" "platform-tools"
+          { yes 2>/dev/null || true; } | "$SDK_BIN" --licenses > /dev/null
+          { yes 2>/dev/null || true; } | "$SDK_BIN" --install "platforms;android-37.0" "build-tools;37.0.0" "platform-tools"
       - run: npm ci
       - run: npm run cap:sync
       - name: Grant execute permission for gradlew
