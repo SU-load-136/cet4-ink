@@ -413,6 +413,8 @@ const BASE_CET4_DICT: Record<string, Omit<DictEntry, 'word'>> = {
 };
 
 const externalDictStore: Record<string, Omit<DictEntry, 'word'>> = {};
+const LOOKUP_KEYS_CACHE = new Map<string, string[]>();
+const DICT_LOOKUP_CACHE = new Map<string, DictEntry | null>();
 
 /**
  * 扩展词库接口：允许运行时导入外部 CET-4 JSON 词典
@@ -424,6 +426,9 @@ export function registerExternalDict(entries: Record<string, Omit<DictEntry, 'wo
     if (!key || !entry.meaning) continue;
     externalDictStore[key] = entry;
     count += 1;
+  }
+  if (count > 0) {
+    DICT_LOOKUP_CACHE.clear();
   }
   return count;
 }
@@ -595,50 +600,79 @@ function generateCandidateLemmas(word: string): string[] {
   return Array.from(candidates);
 }
 
+const RE_PURE_ALPHA = /^[a-z]+$/;
+const RE_TRIM_NON_ALPHA = /^[^a-z]+|[^a-z'-]+$/g;
+const RE_POSSESSIVE_S = /'s$/;
+
 export function normalizeWordKey(rawWord: string): string {
-  return rawWord
-    .trim()
-    .toLowerCase()
-    .replace(/^[^a-z]+|[^a-z'-]+$/g, '')
-    .replace(/'s$/, '');
+  const lower = rawWord.trim().toLowerCase();
+  if (!lower || RE_PURE_ALPHA.test(lower)) return lower;
+  return lower.replace(RE_TRIM_NON_ALPHA, '').replace(RE_POSSESSIVE_S, '');
 }
 
 /**
- * 返回单词的规范化检索键候选（原形优先 + 常见屈折还原），供本地查词与跨真题熟知度匹配复用
+ * 返回单词的规范化检索键候选（带内存记忆化缓存，高频重复词实现 0 分配 O(1) 返回）
  */
 export function getWordLookupKeys(rawWord: string): string[] {
   const cleaned = normalizeWordKey(rawWord);
   if (!cleaned) return [];
+
+  const cached = LOOKUP_KEYS_CACHE.get(cleaned);
+  if (cached) return cached;
+
   const keys = new Set<string>([cleaned]);
-  const hyphenNorm = cleaned.replace(/-/g, '_');
-  if (hyphenNorm !== cleaned) keys.add(hyphenNorm);
-  for (const lemma of generateCandidateLemmas(cleaned)) {
-    keys.add(lemma);
+  if (cleaned.indexOf('-') !== -1) {
+    keys.add(cleaned.replace(/-/g, '_'));
   }
-  return Array.from(keys);
+  const lemmas = generateCandidateLemmas(cleaned);
+  for (let i = 0; i < lemmas.length; i++) {
+    keys.add(lemmas[i]);
+  }
+  const result = Array.from(keys);
+  if (LOOKUP_KEYS_CACHE.size > 5000) LOOKUP_KEYS_CACHE.clear();
+  LOOKUP_KEYS_CACHE.set(cleaned, result);
+  return result;
 }
 
 /**
- * 0ms 本地查询英文单词（支持常见词形还原与外部扩充词库）
+ * 0ms 本地查询英文单词（O(1) 原始词直查 + 记忆化缓存 + 词形还原）
  */
 export function lookupLocalWord(rawWord: string): DictEntry | null {
+  const fastCached = DICT_LOOKUP_CACHE.get(rawWord);
+  if (fastCached !== undefined) return fastCached;
+
   const cleaned = normalizeWordKey(rawWord);
   if (!cleaned) return null;
 
-  const normalizedHyphen = cleaned.replace(/-/g, '_');
-  const direct = getCombinedEntry(cleaned) ?? getCombinedEntry(normalizedHyphen);
-  if (direct) {
-    return { word: cleaned, ...direct };
+  const cached = cleaned === rawWord ? undefined : DICT_LOOKUP_CACHE.get(cleaned);
+  if (cached !== undefined) {
+    if (DICT_LOOKUP_CACHE.size > 5000) DICT_LOOKUP_CACHE.clear();
+    DICT_LOOKUP_CACHE.set(rawWord, cached);
+    return cached;
   }
 
-  for (const candidate of generateCandidateLemmas(cleaned)) {
-    const found = getCombinedEntry(candidate);
-    if (found) {
-      return { word: candidate, ...found };
+  let resolved: DictEntry | null = null;
+  const direct =
+    getCombinedEntry(cleaned) ??
+    (cleaned.indexOf('-') !== -1 ? getCombinedEntry(cleaned.replace(/-/g, '_')) : undefined);
+  if (direct) {
+    resolved = { word: cleaned, ...direct };
+  } else {
+    const keys = getWordLookupKeys(cleaned);
+    for (let i = 1; i < keys.length; i++) {
+      const candidate = keys[i];
+      const found = getCombinedEntry(candidate);
+      if (found) {
+        resolved = { word: candidate, ...found };
+        break;
+      }
     }
   }
 
-  return null;
+  if (DICT_LOOKUP_CACHE.size > 5000) DICT_LOOKUP_CACHE.clear();
+  DICT_LOOKUP_CACHE.set(cleaned, resolved);
+  if (rawWord !== cleaned) DICT_LOOKUP_CACHE.set(rawWord, resolved);
+  return resolved;
 }
 
 export function getDictCount(): number {

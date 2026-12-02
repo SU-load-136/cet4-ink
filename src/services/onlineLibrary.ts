@@ -31,30 +31,76 @@ function normalizeMirrorPrefix(mirrorPrefix?: string): string {
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
 }
 
-async function fetchTextResilient(urls: string[]): Promise<string> {
-  let lastError: unknown = null;
-  for (const url of urls) {
-    try {
-      if (Capacitor.isNativePlatform()) {
-        const res = await CapacitorHttp.get({ url, connectTimeout: 12000, readTimeout: 12000 });
-        if (res.status >= 200 && res.status < 300) {
-          return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-        }
-        lastError = new Error(`HTTP ${res.status}`);
-      } else {
-        const res = await fetch(url);
-        if (res.ok) {
-          return await res.text();
-        }
-        lastError = new Error(`HTTP ${res.status}`);
-      }
-    } catch (err) {
-      lastError = err;
+function raceFirstSuccess<T>(tasks: Promise<T>[]): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let remaining = tasks.length;
+    if (remaining === 0) {
+      reject(new Error('网络请求失败，缺少可用数据源。'));
+      return;
     }
+    let settled = false;
+    let firstError: unknown = null;
+
+    tasks.forEach((task) => {
+      task.then(
+        (value) => {
+          if (!settled) {
+            settled = true;
+            resolve(value);
+          }
+        },
+        (err) => {
+          if (firstError === null) firstError = err;
+          remaining -= 1;
+          if (remaining === 0 && !settled) {
+            reject(
+              firstError instanceof Error
+                ? firstError
+                : new Error('网络请求失败，请检查网络连接或镜像地址设置。')
+            );
+          }
+        }
+      );
+    });
+  });
+}
+
+async function fetchTextResilient(urls: string[]): Promise<string> {
+  if (urls.length === 0) {
+    throw new Error('网络请求失败，缺少可用数据源。');
   }
-  throw lastError instanceof Error
-    ? lastError
-    : new Error('网络请求失败，请检查网络连接或镜像地址设置。');
+
+  const fetchOne = async (url: string, signal?: AbortSignal): Promise<string> => {
+    if (Capacitor.isNativePlatform()) {
+      const res = await CapacitorHttp.get({ url, connectTimeout: 8000, readTimeout: 8000 });
+      if (res.status >= 200 && res.status < 300) {
+        return typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+      }
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const res = await fetch(url, { signal });
+    if (res.ok) {
+      return await res.text();
+    }
+    throw new Error(`HTTP ${res.status}`);
+  };
+
+  if (urls.length === 1) {
+    return fetchOne(urls[0]);
+  }
+
+  // 多 CDN / 镜像并发竞速：谁先成功立即采用并取消其余慢连接
+  const controllers = urls.map(() => (typeof AbortController !== 'undefined' ? new AbortController() : null));
+  return raceFirstSuccess(
+    urls.map((url, idx) =>
+      fetchOne(url, controllers[idx]?.signal).then((text) => {
+        controllers.forEach((ctrl, cIdx) => {
+          if (cIdx !== idx) ctrl?.abort();
+        });
+        return text;
+      })
+    )
+  );
 }
 
 function parseYearAndTitle(path: string): { yearGroup: string; title: string } {
@@ -172,8 +218,11 @@ export async function fetchOnlineMarkdownFile(
   const mirror = normalizeMirrorPrefix(mirrorPrefix);
   const rawUrl = `https://raw.githubusercontent.com/${item.repo}/${item.branch}/${item.path}`;
   const jsdUrl = `https://cdn.jsdelivr.net/gh/${item.repo}@${item.branch}/${item.path}`;
+  const fastlyJsdUrl = `https://fastly.jsdelivr.net/gh/${item.repo}@${item.branch}/${item.path}`;
 
-  const candidates = mirror ? [`${mirror}${rawUrl}`, jsdUrl, rawUrl] : [jsdUrl, rawUrl];
+  const candidates = mirror
+    ? [`${mirror}${rawUrl}`, fastlyJsdUrl, jsdUrl, rawUrl]
+    : [fastlyJsdUrl, jsdUrl, rawUrl];
   return fetchTextResilient(candidates);
 }
 

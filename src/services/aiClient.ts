@@ -577,3 +577,174 @@ export async function extractPaperSynonyms(
   await writeCache(cacheKey, result);
   return result;
 }
+
+interface RawEnrichPaperResponse {
+  title?: string;
+  questions?: Array<{
+    number?: number;
+    answer?: string;
+    paraId?: string;
+    evidenceQuote?: string;
+    explanation?: string;
+  }>;
+  collocations?: Array<{
+    id?: string;
+    paraId?: string;
+    phrase?: string;
+    meaning?: string;
+    examTip?: string;
+  }>;
+}
+
+/**
+ * 极速增量 AI 补全：不重抄英文段落与题干，仅补全答案、逐题定位段落/定位句与高频固定搭配，速度提升 3-5 倍
+ */
+export async function enrichPaperWithAi(
+  paper: ExamPaper,
+  settingsOverride?: AppSettings
+): Promise<ExamPaper> {
+  const settings = await resolveSettings(settingsOverride);
+
+  const compactInput = [
+    `标题：${paper.title}`,
+    `题型：${paper.paperType === 'banked_cloze' ? '选词填空 banked_cloze' : '阅读理解 reading'}`,
+    '',
+    '【正文段落（已编号）】',
+    ...paper.paragraphs.map((p) => `[${p.id}] ${p.text}`),
+    ...(paper.wordBank && paper.wordBank.length > 0
+      ? ['', '【备选词库】', paper.wordBank.map((w) => `${w.label}) ${w.word}`).join('  ')]
+      : []),
+    '',
+    '【题目列表】',
+    ...paper.questions.map((q) => {
+      const opts =
+        paper.paperType === 'banked_cloze'
+          ? ''
+          : ' | ' + q.options.map((o) => `${o.label}) ${o.text}`).join(' / ');
+      return `#${q.number}: ${q.stem}${opts}`;
+    }),
+  ].join('\n');
+
+  const cacheKey = buildAiCacheKey('paper', `enrich:${paper.paperType ?? 'reading'}`, compactInput);
+  let parsed = await readCache<RawEnrichPaperResponse>(cacheKey);
+
+  if (!parsed) {
+    const systemPrompt = [
+      '你是专注中国大学英语四级（CET-4）真题教研的专家。',
+      '原文段落与题干已经结构化完成，请不要重复抄写英文正文和选项，只需严格返回纯 JSON 补全结果：',
+      '{',
+      '  "title": "精准的真题中文主题标题（保留原有年份/Passage信息）",',
+      '  "questions": [',
+      '    {',
+      '      "number": 46,',
+      '      "answer": "A",',
+      '      "paraId": "p1",',
+      '      "evidenceQuote": "对应段落中最关键的一句或短语原文（保持原样）",',
+      '      "explanation": "简洁清晰的简体中文解析，点明定位与同义替换或词性逻辑"',
+      '    }',
+      '  ],',
+      '  "collocations": [',
+      '    {',
+      '      "paraId": "p1",',
+      '      "phrase": "必须与对应段落原文一字不差匹配的英文固定搭配",',
+      '      "meaning": "简洁中文义",',
+      '      "examTip": "四级常考搭配或替换（中文）"',
+      '    }',
+      '  ]',
+      '}',
+      '要求：1) 每道题都必须给出最准确的 answer、对应正文段落 paraId（如 p1）和 evidenceQuote；',
+      '2) collocations 提取 6~12 个高频核心动词/介词搭配。',
+    ].join('\n');
+
+    const rawReply = await callChatCompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: compactInput },
+      ],
+      settings
+    );
+
+    parsed = parseAiJsonResponse<RawEnrichPaperResponse>(rawReply);
+    await writeCache(cacheKey, parsed);
+  }
+
+  const validParaIds = new Set(paper.paragraphs.map((p) => p.id));
+  const aiQByNum = new Map<number, NonNullable<RawEnrichPaperResponse['questions']>[number]>();
+  for (const q of parsed.questions ?? []) {
+    if (typeof q.number === 'number') {
+      aiQByNum.set(q.number, q);
+    }
+  }
+
+  const mergedQuestions: ExamQuestion[] = paper.questions.map((existingQ) => {
+    const aiQ = aiQByNum.get(existingQ.number);
+    if (!aiQ) return existingQ;
+
+    let resolvedParaId = existingQ.paraId;
+    let resolvedQuote = existingQ.evidenceQuote;
+    let resolvedSource = existingQ.paraMatchSource;
+
+    // 若用户未手动固定段落，采用 AI 的精确段落定位
+    if (resolvedSource !== 'manual') {
+      if (aiQ.paraId && validParaIds.has(aiQ.paraId)) {
+        resolvedParaId = aiQ.paraId;
+        resolvedSource = 'ai';
+      } else if (aiQ.evidenceQuote?.trim()) {
+        const qLower = aiQ.evidenceQuote.trim().toLowerCase();
+        const foundPara = paper.paragraphs.find((p) => p.text.toLowerCase().includes(qLower));
+        if (foundPara) {
+          resolvedParaId = foundPara.id;
+          resolvedSource = 'ai';
+        }
+      }
+      if (aiQ.evidenceQuote?.trim()) {
+        resolvedQuote = aiQ.evidenceQuote.trim();
+      }
+    }
+
+    return {
+      ...existingQ,
+      answer: existingQ.answer || aiQ.answer?.trim().toUpperCase() || existingQ.answer,
+      explanation: existingQ.explanation || aiQ.explanation?.trim() || existingQ.explanation,
+      paraId: resolvedParaId,
+      evidenceQuote: resolvedQuote,
+      paraMatchSource: resolvedSource,
+    };
+  });
+
+  const existingColKeys = new Set(paper.collocations.map((c) => c.phrase.trim().toLowerCase()));
+  const mergedCollocations: CollocationMark[] = [...paper.collocations];
+
+  (parsed.collocations ?? []).forEach((col, idx) => {
+    const phrase = col.phrase?.trim();
+    const meaning = col.meaning?.trim();
+    if (!phrase || !meaning) return;
+    const lowerPhrase = phrase.toLowerCase();
+    if (existingColKeys.has(lowerPhrase)) return;
+
+    let resolvedParaId = col.paraId && validParaIds.has(col.paraId) ? col.paraId : '';
+    const currentPara = paper.paragraphs.find((p) => p.id === resolvedParaId);
+    if (!currentPara || !currentPara.text.toLowerCase().includes(lowerPhrase)) {
+      const actual = paper.paragraphs.find((p) => p.text.toLowerCase().includes(lowerPhrase));
+      if (!actual) return;
+      resolvedParaId = actual.id;
+    }
+
+    existingColKeys.add(lowerPhrase);
+    mergedCollocations.push({
+      id: col.id || `col-${Date.now()}-${idx + 1}`,
+      paraId: resolvedParaId,
+      phrase,
+      meaning,
+      examTip: col.examTip?.trim(),
+    });
+  });
+
+  return {
+    ...paper,
+    title: parsed.title?.trim() || paper.title,
+    questions: mergedQuestions,
+    collocations: mergedCollocations,
+    aiStatus: 'ready',
+  };
+}

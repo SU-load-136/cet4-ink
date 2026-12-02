@@ -78,14 +78,20 @@ export function buildVocabLookupMaps(items: VocabItem[]): VocabLookupMaps {
 }
 
 /**
- * 按原形与词形还原匹配某单词在 vocabItems 中的历史熟知度记录
+ * 按原形与词形还原匹配某单词在 vocabItems 中的历史熟知度记录（快速路径直接 O(1) 命中）
  */
 export function findWordVocabRecord(
   rawWord: string,
   wordItems: Map<string, VocabItem>
 ): VocabItem | undefined {
-  for (const key of getWordLookupKeys(rawWord)) {
-    const match = wordItems.get(key);
+  if (wordItems.size === 0) return undefined;
+  const quickLower = rawWord.toLowerCase();
+  const quickHit = wordItems.get(quickLower);
+  if (quickHit) return quickHit;
+
+  const keys = getWordLookupKeys(quickLower);
+  for (let i = 0; i < keys.length; i++) {
+    const match = wordItems.get(keys[i]);
     if (match) return match;
   }
   return undefined;

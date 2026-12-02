@@ -25,20 +25,40 @@ function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const RE_BLANK = /(\[\s*(\d{1,2})\s*\]|【\s*(\d{1,2})\s*】|_{2,}\s*(\d{1,2})\s*_{2,}|\(\s*(\d{1,2})\s*\))/g;
+const RE_PLAIN_WORDS = /[A-Za-z]+(?:[-'][A-Za-z]+)*|[^A-Za-z]+/g;
+const RE_SENTENCES = /[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g;
+const RE_STARTS_ALPHA = /^[A-Za-z]/;
+const COLLOCATION_RE_CACHE = new Map<string, RegExp>();
+
+function getCollocationRegex(phrase: string): RegExp {
+  const key = phrase.trim().toLowerCase();
+  let re = COLLOCATION_RE_CACHE.get(key);
+  if (!re) {
+    re = new RegExp(`\\b${escapeRegExp(phrase.trim())}\\b`, 'gi');
+    if (COLLOCATION_RE_CACHE.size > 1000) COLLOCATION_RE_CACHE.clear();
+    COLLOCATION_RE_CACHE.set(key, re);
+  }
+  re.lastIndex = 0;
+  return re;
+}
+
 function tokenizeWords(
   text: string,
   prefix: string,
   paperType: PaperType = 'reading'
 ): WordOrPunctToken[] {
-  if (paperType === 'banked_cloze') {
+  if (
+    paperType === 'banked_cloze' &&
+    (text.indexOf('[') !== -1 || text.indexOf('【') !== -1 || text.indexOf('_') !== -1 || text.indexOf('(') !== -1)
+  ) {
     const tokens: WordOrPunctToken[] = [];
-    // 识别选词填空占位符：[26] / 【26】 / __26__ / (26)
-    const blankRegex = /(\[\s*(\d{1,2})\s*\]|【\s*(\d{1,2})\s*】|_{2,}\s*(\d{1,2})\s*_{2,}|\(\s*(\d{1,2})\s*\))/g;
+    RE_BLANK.lastIndex = 0;
     let lastIndex = 0;
     let match: RegExpExecArray | null;
     let segIdx = 0;
 
-    while ((match = blankRegex.exec(text)) !== null) {
+    while ((match = RE_BLANK.exec(text)) !== null) {
       if (match.index > lastIndex) {
         const plain = text.slice(lastIndex, match.index);
         tokens.push(...tokenizePlainWords(plain, `${prefix}-b${segIdx++}`));
@@ -63,16 +83,20 @@ function tokenizeWords(
 }
 
 function tokenizePlainWords(text: string, prefix: string): WordOrPunctToken[] {
-  const parts = text.match(/[A-Za-z]+(?:[-'][A-Za-z]+)*|[^A-Za-z]+/g) ?? [text];
-  return parts.map((part, idx) => {
-    const isWord = /^[A-Za-z]/.test(part);
-    return {
+  const parts = text.match(RE_PLAIN_WORDS);
+  if (!parts) return [{ id: `${prefix}-t0`, text, isWord: false }];
+  const tokens = new Array<WordOrPunctToken>(parts.length);
+  for (let idx = 0; idx < parts.length; idx++) {
+    const part = parts[idx];
+    const isWord = RE_STARTS_ALPHA.test(part);
+    tokens[idx] = {
       id: `${prefix}-t${idx}`,
       text: part,
       isWord,
       cleanWord: isWord ? part.toLowerCase() : undefined,
     };
-  });
+  }
+  return tokens;
 }
 
 function splitSentenceByCollocations(
@@ -91,11 +115,19 @@ function splitSentenceByCollocations(
   }
 
   // 长短语优先匹配，防止子串覆盖长搭配
-  const sorted = [...collocations].sort((a, b) => b.phrase.length - a.phrase.length);
+  const sorted =
+    collocations.length > 1
+      ? [...collocations].sort((a, b) => b.phrase.length - a.phrase.length)
+      : collocations;
   const matches: { start: number; end: number; collocation: CollocationMark }[] = [];
+  const lowerSentence = sentenceText.toLowerCase();
 
-  for (const col of sorted) {
-    const pattern = new RegExp(`\\b${escapeRegExp(col.phrase.trim())}\\b`, 'gi');
+  for (let cIdx = 0; cIdx < sorted.length; cIdx++) {
+    const col = sorted[cIdx];
+    const cleanPhrase = col.phrase.trim();
+    if (!cleanPhrase || !lowerSentence.includes(cleanPhrase.toLowerCase())) continue;
+
+    const pattern = getCollocationRegex(cleanPhrase);
     let match: RegExpExecArray | null;
     while ((match = pattern.exec(sentenceText)) !== null) {
       const start = match.index;
@@ -162,7 +194,7 @@ export function parseParagraphSentences(
   paraCollocations: CollocationMark[],
   paperType: PaperType = 'reading'
 ): SentenceSegment[] {
-  const rawSentences = text.match(/[^.!?]+[.!?]+(?:\s+|$)|[^.!?]+$/g) ?? [text];
+  const rawSentences = text.match(RE_SENTENCES) ?? [text];
 
   return rawSentences.map((raw, sentenceIndex) => {
     const prefix = `${paraId}-sent${sentenceIndex}`;

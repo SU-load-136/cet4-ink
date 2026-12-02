@@ -11,23 +11,28 @@ import {
   Settings,
   Sparkles,
   X,
+  Zap,
 } from 'lucide-react';
 import { MissingApiKeyError, parseExamPaper } from '../services/aiClient';
 import {
   fetchOnlineMarkdownFile,
   fetchOnlineRepoCatalog,
-  splitExamMarkdownSections,
-  type MarkdownExamSection,
   type OnlineExamCatalogItem,
 } from '../services/onlineLibrary';
+import {
+  buildPapersFromDrafts,
+  splitDocumentIntoDrafts,
+  type DocumentSectionDraft,
+} from '../services/paperStructurer';
 import type { AppSettings, ExamPaper, PaperTheme } from '../types';
+import { SectionDraftPartitioner } from './SectionDraftPartitioner';
 
 interface OnlineLibraryModalProps {
   open: boolean;
   paperTheme: PaperTheme;
   settings: AppSettings;
   existingPapers: ExamPaper[];
-  onImported: (paper: ExamPaper) => void;
+  onImported: (papers: ExamPaper[], options?: { backgroundEnrich?: boolean }) => void;
   onOpenSettings: () => void;
   onClose: () => void;
 }
@@ -47,12 +52,20 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isMissingKey, setIsMissingKey] = useState(false);
 
-  // 选中试卷并拆选篇目步骤
+  // 选中试卷并智能拆选篇目步骤
   const [selectedItem, setSelectedItem] = useState<OnlineExamCatalogItem | null>(null);
   const [loadingMarkdown, setLoadingMarkdown] = useState(false);
-  const [sections, setSections] = useState<MarkdownExamSection[]>([]);
+  const [drafts, setDrafts] = useState<DocumentSectionDraft[]>([]);
   const [checkedSectionIds, setCheckedSectionIds] = useState<Set<string>>(new Set());
-  const [importing, setImporting] = useState(false);
+  const [splitMode, setSplitMode] = useState<'split' | 'merged'>('split');
+  const [importingAi, setImportingAi] = useState(false);
+
+  const hasApiKey = Boolean(settings.apiKey.trim());
+  const [backgroundEnrich, setBackgroundEnrich] = useState(hasApiKey);
+
+  useEffect(() => {
+    setBackgroundEnrich(Boolean(settings.apiKey.trim()));
+  }, [settings.apiKey]);
 
   const isNight = paperTheme === 'night';
 
@@ -88,7 +101,7 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
     }
     if (!open) {
       setSelectedItem(null);
-      setSections([]);
+      setDrafts([]);
       setError(null);
       setIsMissingKey(false);
     }
@@ -113,6 +126,11 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
     return Array.from(groups.entries());
   }, [catalog, search]);
 
+  const selectedDrafts = useMemo(
+    () => drafts.filter((d) => checkedSectionIds.has(d.id)),
+    [drafts, checkedSectionIds]
+  );
+
   if (!open) return null;
 
   const handleSelectItem = async (item: OnlineExamCatalogItem) => {
@@ -120,12 +138,14 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
     setLoadingMarkdown(true);
     setError(null);
     setIsMissingKey(false);
-    setSections([]);
+    setDrafts([]);
     try {
       const md = await fetchOnlineMarkdownFile(item, settings.githubMirrorPrefix);
-      const split = splitExamMarkdownSections(md);
-      setSections(split);
-      setCheckedSectionIds(new Set(split.filter((s) => s.defaultSelected).map((s) => s.id)));
+      const { drafts: parsedDrafts } = splitDocumentIntoDrafts(md, item.title);
+      setDrafts(parsedDrafts);
+      setCheckedSectionIds(
+        new Set(parsedDrafts.filter((s) => s.defaultSelected).map((s) => s.id))
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : '下载真题 Markdown 原文失败。');
     } finally {
@@ -142,23 +162,39 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
     });
   };
 
-  const handleImportSelected = async () => {
+  const handleInstantImport = () => {
     if (!selectedItem) return;
-    const chosen = sections.filter((s) => checkedSectionIds.has(s.id));
-    if (chosen.length === 0) {
-      setError('请至少勾选 1 个篇目（建议每次勾选 1 篇仔细阅读或选词填空，解析最精准）。');
+    if (selectedDrafts.length === 0) {
+      setError('请至少勾选 1 个篇目（建议勾选阅读 Passage 或选词填空）。');
       return;
     }
 
-    setImporting(true);
+    const papers = buildPapersFromDrafts(selectedDrafts, splitMode, {
+      mergedTitle: selectedItem.title,
+      sourceRef: selectedItem.id,
+    });
+    if (papers.length === 0 || papers.every((p) => p.paragraphs.length === 0)) {
+      setError('所选片段不含可精读英文短文（例如误选了听力题干），请勾选阅读短文或选词填空。');
+      return;
+    }
+
+    onImported(papers, { backgroundEnrich: hasApiKey && backgroundEnrich });
+    onClose();
+  };
+
+  const handleAiDeepImport = async () => {
+    if (!selectedItem || selectedDrafts.length === 0) return;
+    setImportingAi(true);
     setError(null);
     setIsMissingKey(false);
     try {
-      const combinedText = chosen.map((c) => c.text).join('\n\n---\n\n');
+      const combinedText = selectedDrafts
+        .map((c) => `${c.title}\n\n${c.rawText}`)
+        .join('\n\n---\n\n');
       const paperTypeHint =
-        chosen.length === 1 && chosen[0].kind === 'banked_cloze'
+        selectedDrafts.length === 1 && selectedDrafts[0].kind === 'banked_cloze'
           ? 'banked_cloze'
-          : chosen.length === 1 && chosen[0].kind === 'reading'
+          : selectedDrafts.length === 1 && selectedDrafts[0].kind === 'reading'
           ? 'reading'
           : undefined;
 
@@ -166,15 +202,15 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
         paperTypeHint,
         sourceRef: selectedItem.id,
       });
-      onImported(parsed);
+      onImported([parsed], { backgroundEnrich: false });
       onClose();
     } catch (err) {
       if (err instanceof MissingApiKeyError) {
         setIsMissingKey(true);
       }
-      setError(err instanceof Error ? err.message : '解析真题失败，请重试。');
+      setError(err instanceof Error ? err.message : '解析真题失败，可改用“极速秒开导入”。');
     } finally {
-      setImporting(false);
+      setImportingAi(false);
     }
   };
 
@@ -187,7 +223,7 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
     >
       <div className="fixed inset-0 bg-slate-950/50 backdrop-blur-xs" onClick={onClose} />
       <div
-        className={`relative z-10 w-full max-w-3xl rounded-3xl border shadow-2xl overflow-hidden flex flex-col max-h-[88vh] ${
+        className={`relative z-10 w-full max-w-3xl rounded-3xl border shadow-2xl overflow-hidden flex flex-col max-h-[90vh] ${
           isNight
             ? 'bg-slate-900 border-slate-800 text-slate-100'
             : 'bg-white border-slate-200 text-slate-900'
@@ -240,7 +276,7 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
                   type="text"
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="搜索年份或卷号（如 2024 / 2023.12）..."
+                  placeholder="搜索年份或卷号（如 2024 / 2023.06）..."
                   className={`w-full pl-9 pr-3 py-2 rounded-xl border text-xs outline-none ${
                     isNight
                       ? 'bg-slate-800 border-slate-700 text-slate-100'
@@ -327,7 +363,7 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
             </div>
           </>
         ) : (
-          /* 选定套卷后的智能分篇勾选界面 */
+          /* 选定套卷后的短文与题号划分勾选界面 */
           <>
             <div
               className={`px-6 py-3 border-b flex items-center justify-between gap-2 ${
@@ -338,7 +374,7 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
                 type="button"
                 onClick={() => {
                   setSelectedItem(null);
-                  setSections([]);
+                  setDrafts([]);
                   setError(null);
                 }}
                 className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline"
@@ -353,58 +389,18 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
               {loadingMarkdown ? (
                 <div className="py-12 flex flex-col items-center gap-2.5 text-xs opacity-70">
                   <Loader2 className="w-6 h-6 text-sky-500 animate-spin" />
-                  <span>正在下载 Markdown 真题原文...</span>
+                  <span>正在下载 Markdown 真题并自动划分短文与题号...</span>
                 </div>
               ) : (
-                <>
-                  <p className="text-xs opacity-75 leading-relaxed">
-                    为防止整套试卷文本过长导致 AI 解析截断，建议每次勾选{' '}
-                    <strong>1 篇仔细阅读</strong> 或 <strong>选词填空</strong> 导入精读：
-                  </p>
-                  {sections.map((sec) => {
-                    const checked = checkedSectionIds.has(sec.id);
-                    const badgeLabel =
-                      sec.kind === 'banked_cloze'
-                        ? '选词填空'
-                        : sec.kind === 'reading'
-                        ? '阅读理解'
-                        : '其他题型';
-                    return (
-                      <label
-                        key={sec.id}
-                        className={`block rounded-2xl border p-3.5 cursor-pointer transition-all ${
-                          checked
-                            ? isNight
-                              ? 'border-sky-500 bg-sky-950/40'
-                              : 'border-sky-500 bg-sky-50/70'
-                            : isNight
-                            ? 'border-slate-800 bg-slate-800/40'
-                            : 'border-slate-200 bg-white'
-                        }`}
-                      >
-                        <div className="flex items-start gap-2.5">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleSection(sec.id)}
-                            className="mt-1 rounded accent-sky-600"
-                          />
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-sm font-semibold truncate">{sec.title}</span>
-                              <span className="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
-                                {badgeLabel} · {sec.text.length}字
-                              </span>
-                            </div>
-                            <p className="mt-1 text-xs opacity-65 line-clamp-2 font-paper">
-                              {sec.text.slice(sec.title.length).trim()}
-                            </p>
-                          </div>
-                        </div>
-                      </label>
-                    );
-                  })}
-                </>
+                <SectionDraftPartitioner
+                  drafts={drafts}
+                  checkedIds={checkedSectionIds}
+                  splitMode={splitMode}
+                  paperTheme={paperTheme}
+                  onChangeDrafts={setDrafts}
+                  onToggleCheck={toggleSection}
+                  onChangeSplitMode={setSplitMode}
+                />
               )}
 
               {error && (
@@ -430,35 +426,73 @@ export const OnlineLibraryModal: React.FC<OnlineLibraryModalProps> = ({
             </div>
 
             <div
-              className={`px-6 py-4 border-t flex items-center justify-end gap-2 ${
+              className={`px-6 py-4 border-t flex flex-wrap items-center justify-between gap-2 ${
                 isNight ? 'border-slate-800' : 'border-slate-100 bg-slate-50/70'
               }`}
             >
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 min-h-[40px] rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                disabled={importing || loadingMarkdown || checkedSectionIds.size === 0}
-                onClick={handleImportSelected}
-                className="inline-flex items-center gap-1.5 px-5 min-h-[40px] rounded-xl text-xs font-semibold bg-sky-600 hover:bg-sky-700 disabled:bg-slate-300 disabled:text-slate-500 text-white shadow-sm"
-              >
-                {importing ? (
-                  <>
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>AI 正在解析所选篇目...</span>
-                  </>
+              <div>
+                {hasApiKey ? (
+                  <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={backgroundEnrich}
+                      onChange={(e) => setBackgroundEnrich(e.target.checked)}
+                      className="rounded accent-sky-600"
+                    />
+                    <span>秒开后后台静默 AI 补全答案、精读定位与搭配</span>
+                  </label>
                 ) : (
-                  <>
-                    <Sparkles className="w-4 h-4" />
-                    <span>解析并打开刷题</span>
-                  </>
+                  <span className="text-[11px] opacity-60">
+                    已精准识别 Reading Passage One / Two 及其对应题号
+                  </span>
                 )}
-              </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-3.5 min-h-[40px] rounded-xl text-xs font-semibold border border-slate-200 dark:border-slate-700"
+                >
+                  取消
+                </button>
+
+                {hasApiKey && selectedDrafts.length === 1 && (
+                  <button
+                    type="button"
+                    disabled={importingAi || loadingMarkdown}
+                    onClick={() => void handleAiDeepImport()}
+                    className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-xl text-xs font-semibold border border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40"
+                  >
+                    {importingAi ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>AI 重排中...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>AI 慢速重排</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={importingAi || loadingMarkdown || selectedDrafts.length === 0}
+                  onClick={handleInstantImport}
+                  className="inline-flex items-center gap-1.5 px-5 min-h-[40px] rounded-xl text-xs font-semibold bg-sky-600 hover:bg-sky-700 disabled:bg-slate-300 disabled:text-slate-500 text-white shadow-sm"
+                >
+                  <Zap className="w-4 h-4" />
+                  <span>
+                    极速秒开导入
+                    {selectedDrafts.length > 1 && splitMode === 'split'
+                      ? `（拆为 ${selectedDrafts.length} 篇）`
+                      : ''}
+                  </span>
+                </button>
+              </div>
             </div>
           </>
         )}

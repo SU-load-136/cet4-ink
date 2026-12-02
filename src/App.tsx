@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { AUTO_SAVE_DEBOUNCE_MS, HIGHLIGHTER_COLORS, PEN_COLORS } from './constants/drawing';
 import { registerExternalDict } from './data/cet4MiniDict';
@@ -17,6 +17,7 @@ import { usePwaInstall } from './hooks/usePwaInstall';
 import { usePwaUpdate } from './hooks/usePwaUpdate';
 import {
   analyzeLongSentence,
+  enrichPaperWithAi,
   extractPaperSynonyms,
   MissingApiKeyError,
 } from './services/aiClient';
@@ -43,15 +44,27 @@ import type {
 } from './types';
 import type { ImportBackupResult } from './utils/jsonBackup';
 import type { ActiveSentenceTarget } from './components/AiAnalysisPanel';
-import { ImportPaperModal } from './components/ImportPaperModal';
-import { JsonBackupModal } from './components/JsonBackupModal';
-import { OnlineLibraryModal } from './components/OnlineLibraryModal';
 import { PaperLibraryDrawer } from './components/PaperLibraryDrawer';
 import { PaperViewport } from './components/PaperViewport';
-import { ReviewSheetModal } from './components/ReviewSheetModal';
 import { RightDrawer } from './components/RightDrawer';
-import { SettingsModal } from './components/SettingsModal';
 import { Toolbar } from './components/Toolbar';
+
+// 弹窗级重型组件（含 PDF/Word/图谱导出等）全部按需懒加载，显著压缩首屏 JS 解析体积
+const ImportPaperModal = lazy(() =>
+  import('./components/ImportPaperModal').then((m) => ({ default: m.ImportPaperModal }))
+);
+const OnlineLibraryModal = lazy(() =>
+  import('./components/OnlineLibraryModal').then((m) => ({ default: m.OnlineLibraryModal }))
+);
+const ReviewSheetModal = lazy(() =>
+  import('./components/ReviewSheetModal').then((m) => ({ default: m.ReviewSheetModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const JsonBackupModal = lazy(() =>
+  import('./components/JsonBackupModal').then((m) => ({ default: m.JsonBackupModal }))
+);
 
 export function App() {
   const [loading, setLoading] = useState(true);
@@ -92,12 +105,20 @@ export function App() {
   const [synonymsError, setSynonymsError] = useState<string | null>(null);
   const [synonymsMissingKey, setSynonymsMissingKey] = useState(false);
 
-  // 词搭本原句高亮跳转定位
+  // 词搭本原句高亮跳转定位 & 题号<->段落双向锚定
   const [highlightedSentence, setHighlightedSentence] = useState<{
     paperId: string;
     sentence: string;
     nonce: number;
   } | null>(null);
+  const [focusedQuestion, setFocusedQuestion] = useState<{ id: string; nonce: number } | null>(null);
+  const [jumpTargetPara, setJumpTargetPara] = useState<{
+    paperId: string;
+    paraId: string;
+    quote?: string;
+    nonce: number;
+  } | null>(null);
+  const [enrichingPaperIds, setEnrichingPaperIds] = useState<string[]>([]);
 
   // 纸面容器宽度与自适应缩放
   const [viewportWidth, setViewportWidth] = useState<number>(0);
@@ -555,45 +576,190 @@ export function App() {
     }, true);
   };
 
-  const handleToggleCollapsePinnedNote = (noteId: string) => {
-    updateActivePaper(
-      (paper) => ({
-        ...paper,
-        pinnedNotes: paper.pinnedNotes.map((n) =>
-          n.id === noteId ? { ...n, collapsed: !n.collapsed } : n
-        ),
-      }),
-      true
-    );
-  };
+  const handleToggleCollapsePinnedNote = useCallback(
+    (noteId: string) => {
+      updateActivePaper(
+        (paper) => ({
+          ...paper,
+          pinnedNotes: paper.pinnedNotes.map((n) =>
+            n.id === noteId ? { ...n, collapsed: !n.collapsed } : n
+          ),
+        }),
+        true
+      );
+    },
+    [updateActivePaper]
+  );
 
-  const handleDeletePinnedNote = (noteId: string) => {
-    updateActivePaper(
-      (paper) => ({
-        ...paper,
-        pinnedNotes: paper.pinnedNotes.filter((n) => n.id !== noteId),
-      }),
-      true
-    );
-    showToast('已移除段下贴纸');
-  };
+  const handleDeletePinnedNote = useCallback(
+    (noteId: string) => {
+      updateActivePaper(
+        (paper) => ({
+          ...paper,
+          pinnedNotes: paper.pinnedNotes.filter((n) => n.id !== noteId),
+        }),
+        true
+      );
+      showToast('已移除段下贴纸');
+    },
+    [updateActivePaper, showToast]
+  );
 
-  // === 导入新真题 & 卷库管理 & JSON 恢复 ===
-  const handlePaperImported = async (newPaper: ExamPaper) => {
-    await db.papers.put(newPaper);
+  // === 导入新真题（秒开批量拆分）& 后台增量 AI 补全 & 题号段落绑定 ===
+  const runPaperAiEnrichment = useCallback(
+    async (targetPaper: ExamPaper, interactive = true) => {
+      if (!settings.apiKey.trim()) {
+        if (interactive) {
+          showToast('请先配置 API Key，即可使用 AI 自动生成答案、解析与原文定位');
+          setSettingsOpen(true);
+        }
+        return;
+      }
+      setEnrichingPaperIds((prev) =>
+        prev.includes(targetPaper.id) ? prev : [...prev, targetPaper.id]
+      );
+      try {
+        const enriched = await enrichPaperWithAi(targetPaper, settings);
+        // 安全增量合入最新内存与 IndexedDB 状态，绝不覆盖用户已经做的选项、手动段落绑定和贴纸
+        const latestDbPaper = await db.papers.get(targetPaper.id);
+        const basePaper = latestDbPaper ?? targetPaper;
+
+        const enrichedQMap = new Map(enriched.questions.map((q) => [q.number, q]));
+        const mergedQuestions = basePaper.questions.map((q) => {
+          const aiQ = enrichedQMap.get(q.number);
+          if (!aiQ) return q;
+          return {
+            ...q,
+            answer: q.answer || aiQ.answer,
+            explanation: q.explanation || aiQ.explanation,
+            paraId: q.paraMatchSource === 'manual' ? q.paraId : aiQ.paraId || q.paraId,
+            evidenceQuote:
+              q.paraMatchSource === 'manual' ? q.evidenceQuote : aiQ.evidenceQuote || q.evidenceQuote,
+            paraMatchSource:
+              q.paraMatchSource === 'manual' ? 'manual' : aiQ.paraMatchSource ?? q.paraMatchSource,
+          };
+        });
+
+        const existingCols = new Set(basePaper.collocations.map((c) => c.phrase.toLowerCase()));
+        const mergedCols = [
+          ...basePaper.collocations,
+          ...enriched.collocations.filter((c) => !existingCols.has(c.phrase.toLowerCase())),
+        ];
+
+        const mergedPaper: ExamPaper = {
+          ...basePaper,
+          title: enriched.title || basePaper.title,
+          questions: mergedQuestions,
+          collocations: mergedCols,
+          aiStatus: 'ready',
+        };
+
+        await db.papers.put(mergedPaper);
+        setPapers((prev) => prev.map((p) => (p.id === mergedPaper.id ? mergedPaper : p)));
+        showToast(
+          `✨ 已补全「${mergedPaper.title}」答案、段落定位与 ${mergedPaper.collocations.length} 个搭配`
+        );
+      } catch (err) {
+        if (interactive) {
+          if (err instanceof MissingApiKeyError) {
+            setSettingsOpen(true);
+          }
+          showToast(err instanceof Error ? err.message : 'AI 补全失败，请稍后重试');
+        }
+      } finally {
+        setEnrichingPaperIds((prev) => prev.filter((id) => id !== targetPaper.id));
+      }
+    },
+    [settings, showToast]
+  );
+
+  const handlePapersImported = async (
+    newPapers: ExamPaper[],
+    options?: { backgroundEnrich?: boolean }
+  ) => {
+    if (newPapers.length === 0) return;
+    await db.papers.bulkPut(newPapers);
     const updatedPapers = await db.papers.orderBy('createdAt').reverse().toArray();
     setPapers(updatedPapers);
-    setActivePaperId(newPaper.id);
-    setStudyMode('review');
+    const firstPaper = newPapers[0];
+    setActivePaperId(firstPaper.id);
+    setStudyMode(firstPaper.collocations.length > 0 ? 'review' : 'exam');
 
-    const { weakWords, weakCollocations } = scanPaperWeakVocabCount(newPaper, vocabItems);
-    if (weakWords > 0 || weakCollocations > 0) {
+    const { weakWords, weakCollocations } = scanPaperWeakVocabCount(firstPaper, vocabItems);
+    if (newPapers.length > 1) {
       showToast(
-        `导入成功！已自动高亮 ${weakWords} 个历史生词、${weakCollocations} 个固定搭配`
+        `⚡ 已秒开拆分导入 ${newPapers.length} 篇独立短文，当前打开「${firstPaper.title}」`
+      );
+    } else if (weakWords > 0 || weakCollocations > 0) {
+      showToast(
+        `⚡ 秒开成功！含 ${weakWords} 个历史生词、${weakCollocations} 个搭配，已自动匹配题号与短文`
       );
     } else {
-      showToast(`已导入新真题「${newPaper.title}」并提取 ${newPaper.collocations.length} 个固定搭配`);
+      showToast(
+        `⚡ 已秒开导入「${firstPaper.title}」（${firstPaper.paragraphs.length} 段 / ${firstPaper.questions.length} 题）`
+      );
     }
+
+    if (options?.backgroundEnrich && settings.apiKey.trim()) {
+      void (async () => {
+        for (const p of newPapers) {
+          if (p.aiStatus !== 'ready' || p.collocations.length === 0) {
+            await runPaperAiEnrichment(p, false);
+          }
+        }
+      })();
+    }
+  };
+
+  const handleBindQuestionPara = useCallback(
+    (questionId: string, paraId: string | undefined) => {
+      updateActivePaper(
+        (paper) => ({
+          ...paper,
+          questions: paper.questions.map((q) =>
+            q.id === questionId
+              ? {
+                  ...q,
+                  paraId,
+                  paraMatchSource: paraId ? 'manual' : undefined,
+                }
+              : q
+          ),
+        }),
+        true
+      );
+      const targetQ = activePaper?.questions.find((q) => q.id === questionId);
+      if (targetQ) {
+        showToast(
+          paraId
+            ? `已将 Q${targetQ.number} 对应至 ${paraId.toUpperCase()}`
+            : `已取消 Q${targetQ.number} 段落绑定`
+        );
+      }
+    },
+    [updateActivePaper, activePaper?.questions, showToast]
+  );
+
+  const handleJumpToQuestion = useCallback(
+    (questionNumber: number) => {
+      if (!activePaper) return;
+      const q = activePaper.questions.find((item) => item.number === questionNumber);
+      if (!q) return;
+      setDrawerOpen(true);
+      setDrawerTab('answer');
+      setFocusedQuestion({ id: q.id, nonce: Date.now() });
+    },
+    [activePaper]
+  );
+
+  const handleJumpToPara = (paraId: string, quote?: string) => {
+    if (!activePaper) return;
+    setJumpTargetPara({
+      paperId: activePaper.id,
+      paraId,
+      quote,
+      nonce: Date.now(),
+    });
   };
 
   const handleDeletePaper = async (paperId: string) => {
@@ -798,6 +964,11 @@ export function App() {
           onChangeZoom={handleChangeZoom}
           onViewportWidthChange={setViewportWidth}
           highlightedSentence={highlightedSentence}
+          jumpTargetPara={jumpTargetPara}
+          enrichingAi={enrichingPaperIds.includes(activePaper.id)}
+          onTriggerAiEnrich={() => void runPaperAiEnrichment(activePaper, true)}
+          onJumpToQuestion={handleJumpToQuestion}
+          onBindQuestionPara={handleBindQuestionPara}
         />
 
         {drawerOpen && (
@@ -812,6 +983,11 @@ export function App() {
             onChangeReason={handleChangeReason}
             onSubmitPaper={handleSubmitPaper}
             onResetPaper={handleResetPaper}
+            focusedQuestion={focusedQuestion}
+            onJumpToPara={handleJumpToPara}
+            onBindQuestionPara={handleBindQuestionPara}
+            enrichingAi={enrichingPaperIds.includes(activePaper.id)}
+            onTriggerAiEnrich={() => void runPaperAiEnrichment(activePaper, true)}
             synonymsLoading={synonymsLoading}
             synonymsError={synonymsError}
             synonymsMissingKey={synonymsMissingKey}
@@ -855,51 +1031,63 @@ export function App() {
         onClose={() => setLibraryOpen(false)}
       />
 
-      <OnlineLibraryModal
-        open={onlineLibraryOpen}
-        paperTheme={settings.paperTheme}
-        settings={settings}
-        existingPapers={papers}
-        onImported={(p) => void handlePaperImported(p)}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onClose={() => setOnlineLibraryOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {onlineLibraryOpen && (
+          <OnlineLibraryModal
+            open={onlineLibraryOpen}
+            paperTheme={settings.paperTheme}
+            settings={settings}
+            existingPapers={papers}
+            onImported={(list, opts) => void handlePapersImported(list, opts)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onClose={() => setOnlineLibraryOpen(false)}
+          />
+        )}
 
-      <ReviewSheetModal
-        open={reviewSheetOpen}
-        paperTheme={settings.paperTheme}
-        activePaper={activePaper}
-        allPapers={papers}
-        vocabItems={vocabItems}
-        onClose={() => setReviewSheetOpen(false)}
-      />
+        {reviewSheetOpen && (
+          <ReviewSheetModal
+            open={reviewSheetOpen}
+            paperTheme={settings.paperTheme}
+            activePaper={activePaper}
+            allPapers={papers}
+            vocabItems={vocabItems}
+            onClose={() => setReviewSheetOpen(false)}
+          />
+        )}
 
-      <SettingsModal
-        open={settingsOpen}
-        settings={settings}
-        onSave={handleSaveSettings}
-        onClose={() => setSettingsOpen(false)}
-      />
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            settings={settings}
+            onSave={handleSaveSettings}
+            onClose={() => setSettingsOpen(false)}
+          />
+        )}
 
-      <ImportPaperModal
-        open={importPaperOpen}
-        paperTheme={settings.paperTheme}
-        settings={settings}
-        onImported={(p) => void handlePaperImported(p)}
-        onOpenSettings={() => setSettingsOpen(true)}
-        onClose={() => setImportPaperOpen(false)}
-      />
+        {importPaperOpen && (
+          <ImportPaperModal
+            open={importPaperOpen}
+            paperTheme={settings.paperTheme}
+            settings={settings}
+            onImported={(list, opts) => void handlePapersImported(list, opts)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onClose={() => setImportPaperOpen(false)}
+          />
+        )}
 
-      <JsonBackupModal
-        open={backupModal.open}
-        initialMode={backupModal.mode}
-        activePaperId={activePaper.id}
-        activePaperTitle={activePaper.title}
-        paperTheme={settings.paperTheme}
-        onBeforeExportFlush={flushAllNow}
-        onImportComplete={handleBackupImported}
-        onClose={() => setBackupModal((prev) => ({ ...prev, open: false }))}
-      />
+        {backupModal.open && (
+          <JsonBackupModal
+            open={backupModal.open}
+            initialMode={backupModal.mode}
+            activePaperId={activePaper.id}
+            activePaperTitle={activePaper.title}
+            paperTheme={settings.paperTheme}
+            onBeforeExportFlush={flushAllNow}
+            onImportComplete={handleBackupImported}
+            onClose={() => setBackupModal((prev) => ({ ...prev, open: false }))}
+          />
+        )}
+      </Suspense>
 
       {toast && (
         <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900/90 text-white text-xs font-medium shadow-lg backdrop-blur-sm pointer-events-none print:hidden">

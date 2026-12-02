@@ -11,7 +11,7 @@ function average(a: number, b: number): number {
 }
 
 /**
- * 将 perfect-freehand 返回的轮廓点转为二次贝塞尔平滑 SVG path
+ * 将 perfect-freehand 返回的轮廓点转为二次贝塞尔平滑 SVG path（数组拼接避免长笔画 O(N^2) 字符串扩容）
  */
 export function getSvgPathFromStroke(points: number[][]): string {
   const len = points.length;
@@ -21,27 +21,65 @@ export function getSvgPathFromStroke(points: number[][]): string {
     return `M ${x.toFixed(2)} ${y.toFixed(2)} a 1 1 0 1 0 0.01 0 Z`;
   }
 
-  let a = points[0];
-  let b = points[1];
+  const a = points[0];
+  const b = points[1];
   const c = points[2];
 
   if (!c) {
     return `M ${a[0].toFixed(2)} ${a[1].toFixed(2)} L ${b[0].toFixed(2)} ${b[1].toFixed(2)} Z`;
   }
 
-  let result = `M ${a[0].toFixed(2)} ${a[1].toFixed(2)} Q ${b[0].toFixed(2)} ${b[1].toFixed(2)} ${average(
+  const parts = new Array<string>(len);
+  parts[0] = `M ${a[0].toFixed(2)} ${a[1].toFixed(2)} Q ${b[0].toFixed(2)} ${b[1].toFixed(2)} ${average(
     b[0],
     c[0]
   ).toFixed(2)} ${average(b[1], c[1]).toFixed(2)} T`;
 
+  let outIdx = 1;
   for (let i = 2, max = len - 1; i < max; i++) {
-    a = points[i];
-    b = points[i + 1];
-    result += ` ${average(a[0], b[0]).toFixed(2)} ${average(a[1], b[1]).toFixed(2)}`;
+    const p0 = points[i];
+    const p1 = points[i + 1];
+    parts[outIdx++] = ` ${average(p0[0], p1[0]).toFixed(2)} ${average(p0[1], p1[1]).toFixed(2)}`;
   }
 
-  result += ' Z';
-  return result;
+  parts[outIdx] = ' Z';
+  parts.length = outIdx + 1;
+  return parts.join('');
+}
+
+const COMMITTED_STROKE_PATH_CACHE = new WeakMap<
+  InkStroke,
+  { size: number; sim: boolean; pointsLen: number; d: string }
+>();
+
+/**
+ * 缓存已完成笔画的 SVG path，避免新添笔画时对历史笔画重跑 perfect-freehand（O(1) 命中）
+ */
+export function getCachedStrokePathData(
+  stroke: InkStroke,
+  forceSimulatePressure = false
+): string {
+  const size =
+    stroke.size ||
+    (stroke.tool === 'highlighter' ? HIGHLIGHTER_STROKE_OPTIONS.size : PEN_STROKE_OPTIONS.size);
+  const cached = COMMITTED_STROKE_PATH_CACHE.get(stroke);
+  if (
+    cached &&
+    cached.size === size &&
+    cached.sim === forceSimulatePressure &&
+    cached.pointsLen === stroke.points.length
+  ) {
+    return cached.d;
+  }
+
+  const d = renderStrokePathData(stroke.tool, stroke.points, size, forceSimulatePressure);
+  COMMITTED_STROKE_PATH_CACHE.set(stroke, {
+    size,
+    sim: forceSimulatePressure,
+    pointsLen: stroke.points.length,
+    d,
+  });
+  return d;
 }
 
 /**

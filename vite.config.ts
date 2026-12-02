@@ -77,5 +77,19 @@ export default defineConfig(({ mode }) => {
       host: true,
       port: 5173,
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (id.includes('pdfjs-dist')) return 'pdfjs';
+            if (id.includes('mammoth')) return 'mammoth';
+            if (id.includes('react') || id.includes('dexie')) return 'vendor-core';
+            if (id.includes('lucide-react') || id.includes('perfect-freehand')) return 'vendor-ui';
+            return undefined;
+          },
+        },
+      },
+    },
   };
 });

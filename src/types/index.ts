@@ -27,6 +27,25 @@ export interface ExamQuestion {
   explanation: string;
   userChoice?: string;
   userReason?: string; // 逐题精做定位依据
+  sectionId?: string; // 所属短文分区 ID
+  paraId?: string; // 对应的原文段落 ID（如 p2）
+  evidenceQuote?: string; // 对应的原文定位句或短语
+  paraMatchSource?: 'auto' | 'ai' | 'manual';
+}
+
+export interface ExamParagraph {
+  id: string;
+  text: string;
+  sectionId?: string; // 多篇合卷时的短文分区 ID
+  sectionTitle?: string;
+}
+
+export interface PaperSection {
+  id: string;
+  title: string;
+  paperType: PaperType;
+  questionNumbers: number[];
+  paraIds: string[];
 }
 
 export type PaperType = 'reading' | 'banked_cloze';
@@ -50,7 +69,7 @@ export interface ExamPaper {
   id: string;
   title: string;
   createdAt: number;
-  paragraphs: { id: string; text: string }[];
+  paragraphs: ExamParagraph[];
   questions: ExamQuestion[];
   collocations: CollocationMark[];
   pinnedNotes: PinnedNote[];
@@ -59,6 +78,8 @@ export interface ExamPaper {
   wordBank?: WordBankItem[];
   synonyms?: SynonymPair[];
   sourceRef?: string; // 如 online repo 文件路径，用于书架标注已导入
+  sections?: PaperSection[]; // 短文与题号分区元数据
+  aiStatus?: 'local_only' | 'enriching' | 'ready'; // 本地秒开导入后的 AI 补全状态
 }
 
 export interface InkStroke {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   HIGHLIGHTER_STROKE_OPTIONS,
   PALM_MAX_SIZE,
@@ -10,6 +10,7 @@ import type { AppSettings, DrawTool, InkStroke, PaperTheme } from '../types';
 import {
   clientToLogicPoint,
   findHitStrokeIds,
+  getCachedStrokePathData,
   renderStrokePathData,
 } from '../utils/strokeMath';
 
@@ -48,11 +49,10 @@ interface ParagraphInkLayerProps {
 
 /**
  * 段落级手写画布与「笔指分离 + 防误触」容器：
- * - 内嵌透明 <svg class="ink-layer" viewBox="0 0 800 H"> 默认 pointer-events: none
- * - ResizeObserver 精确跟踪当前段落逻辑高度，保证任意缩放与下方贴纸展开/折叠零偏移
- * - onPointerDownCapture 按 pointerType 分流 pen / touch，实现可调冷却期 + 手掌压屏拦截 + touchmove 锁
+ * - 历史笔画通过 WeakMap 缓存 SVG path（O(1) 命中）
+ * - 书写过程中使用 requestAnimationFrame + 原生 SVG DOM 直绘草稿路径，彻底消除高频 pointermove 的 React 重渲染
  */
-export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
+export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = memo(({
   paperId,
   paraId,
   paperTheme,
@@ -69,20 +69,25 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
   children,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const draftHighlighterRef = useRef<SVGPathElement>(null);
+  const draftPenRef = useRef<SVGPathElement>(null);
+  const cachedRectRef = useRef<DOMRect | null>(null);
+  const draftRafRef = useRef<number | null>(null);
+
   const [paraLogicHeight, setParaLogicHeight] = useState<number>(180);
-  const [draftPoints, setDraftPoints] = useState<[number, number, number][] | null>(null);
 
   const activeStrokePointsRef = useRef<[number, number, number][]>([]);
   const lastEraserPointRef = useRef<[number, number] | null>(null);
   const isLocalDrawingRef = useRef<boolean>(false);
   const isLocalErasingRef = useRef<boolean>(false);
 
-  // 1. ResizeObserver 跟踪该段落逻辑高度（offsetHeight 不受外层 CSS scale 影响，恒为 800px 逻辑坐标高度）
+  // 1. ResizeObserver 跟踪该段落逻辑高度，并使当前缓存容器矩形失效
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
 
     const updateHeight = () => {
+      cachedRectRef.current = null;
       const h = Math.max(48, Math.ceil(el.offsetHeight));
       setParaLogicHeight((prev) => (prev === h ? prev : h));
     };
@@ -91,7 +96,13 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
     ro.observe(el);
     updateHeight();
 
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (draftRafRef.current !== null) {
+        cancelAnimationFrame(draftRafRef.current);
+        draftRafRef.current = null;
+      }
+    };
   }, []);
 
   // 2. 挂载非被动 touchmove 监听，防止 iPadOS Safari 手写笔书写时触发页面橡皮筋滚动
@@ -115,34 +126,62 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
   const palmMaxSize = settings.palmSizeThreshold || PALM_MAX_SIZE;
   const effectiveAllowFinger = !settings.stylusOnlyMode && allowFingerDraw;
 
-  const renderedStrokes = useMemo(() => {
-    return strokes.map((stroke) => ({
-      stroke,
-      d: renderStrokePathData(
-        stroke.tool,
-        stroke.points,
-        stroke.size,
-        settings.forceSimulatePressure
-      ),
-    }));
+  // 单次遍历分类并读取 WeakMap 缓存 SVG 路径
+  const { highlighterPaths, penPaths } = useMemo(() => {
+    const hList: { id: string; d: string; color: string }[] = [];
+    const pList: { id: string; d: string; color: string }[] = [];
+    for (let i = 0; i < strokes.length; i++) {
+      const stroke = strokes[i];
+      const d = getCachedStrokePathData(stroke, settings.forceSimulatePressure);
+      const item = { id: stroke.id, d, color: stroke.color };
+      if (stroke.tool === 'highlighter') {
+        hList.push(item);
+      } else {
+        pList.push(item);
+      }
+    }
+    return { highlighterPaths: hList, penPaths: pList };
   }, [strokes, settings.forceSimulatePressure]);
 
-  const draftPathData = useMemo(() => {
-    if (!draftPoints || draftPoints.length === 0 || drawTool === 'eraser') return '';
-    const size =
-      drawTool === 'highlighter'
-        ? settings.highlighterSize || HIGHLIGHTER_STROKE_OPTIONS.size
-        : settings.penSize || PEN_STROKE_OPTIONS.size;
-    return renderStrokePathData(drawTool, draftPoints, size, settings.forceSimulatePressure);
-  }, [draftPoints, drawTool, settings.highlighterSize, settings.penSize, settings.forceSimulatePressure]);
+  const clearDraftPathsImmediate = () => {
+    if (draftRafRef.current !== null) {
+      cancelAnimationFrame(draftRafRef.current);
+      draftRafRef.current = null;
+    }
+    draftHighlighterRef.current?.setAttribute('d', '');
+    draftPenRef.current?.setAttribute('d', '');
+  };
+
+  const flushDraftPathFrame = () => {
+    draftRafRef.current = null;
+    const pts = activeStrokePointsRef.current;
+    if (pts.length === 0 || drawTool === 'eraser') return;
+
+    const isHighlighter = drawTool === 'highlighter';
+    const size = isHighlighter
+      ? settings.highlighterSize || HIGHLIGHTER_STROKE_OPTIONS.size
+      : settings.penSize || PEN_STROKE_OPTIONS.size;
+
+    const d = renderStrokePathData(drawTool, pts, size, settings.forceSimulatePressure);
+    const targetEl = isHighlighter ? draftHighlighterRef.current : draftPenRef.current;
+    const otherEl = isHighlighter ? draftPenRef.current : draftHighlighterRef.current;
+    targetEl?.setAttribute('d', d);
+    otherEl?.setAttribute('d', '');
+  };
+
+  const scheduleDraftPathFrame = () => {
+    if (draftRafRef.current !== null) return;
+    draftRafRef.current = requestAnimationFrame(flushDraftPathFrame);
+  };
 
   const eraseAtPoints = (samples: [number, number, number][]) => {
     if (samples.length === 0) return;
     const hitSet = new Set<string>();
-    for (const [x, y] of samples) {
+    for (let i = 0; i < samples.length; i++) {
+      const [x, y] = samples[i];
       const prev = lastEraserPointRef.current ?? [x, y];
       const ids = findHitStrokeIds(prev, [x, y], strokes);
-      for (const id of ids) hitSet.add(id);
+      for (let j = 0; j < ids.length; j++) hitSet.add(ids[j]);
       lastEraserPointRef.current = [x, y];
     }
     if (hitSet.size > 0) {
@@ -151,19 +190,27 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
   };
 
   const sampleCoalescedLogicPoints = (
-    e: React.PointerEvent<HTMLDivElement>
+    e: React.PointerEvent<HTMLDivElement>,
+    forceRefreshRect = false
   ): [number, number, number][] => {
     const el = containerRef.current;
     if (!el) return [];
-    const rect = el.getBoundingClientRect();
+    let rect = cachedRectRef.current;
+    if (!rect || forceRefreshRect) {
+      rect = el.getBoundingClientRect();
+      cachedRectRef.current = rect;
+    }
     const native = e.nativeEvent;
     const coalesced =
       typeof native.getCoalescedEvents === 'function' ? native.getCoalescedEvents() : null;
     const events = coalesced && coalesced.length > 0 ? coalesced : [native];
 
-    return events.map((pt) =>
-      clientToLogicPoint(pt.clientX, pt.clientY, pt.pressure, rect, paraLogicHeight)
-    );
+    const out = new Array<[number, number, number]>(events.length);
+    for (let i = 0; i < events.length; i++) {
+      const pt = events[i];
+      out[i] = clientToLogicPoint(pt.clientX, pt.clientY, pt.pressure, rect, paraLogicHeight);
+    }
+    return out;
   };
 
   const finishActiveStroke = (pointerId: number, el?: HTMLDivElement) => {
@@ -172,6 +219,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
 
     session.activePenId = null;
     session.lastPenUpTime = performance.now();
+    cachedRectRef.current = null;
 
     if (el && el.hasPointerCapture(pointerId)) {
       try {
@@ -191,7 +239,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
       isLocalDrawingRef.current = false;
       const pts = activeStrokePointsRef.current;
       activeStrokePointsRef.current = [];
-      setDraftPoints(null);
+      clearDraftPathsImmediate();
 
       if (pts.length > 0 && drawTool !== 'eraser') {
         const isHighlighter = drawTool === 'highlighter';
@@ -220,7 +268,6 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
       (effectiveAllowFinger && (e.pointerType === 'touch' || e.pointerType === 'mouse'));
 
     if (!isDrawingInput) {
-      // 触摸/手掌防误触分流：正在书写、抬笔冷却期内、或接触面 > palmMaxSize 直接拦截
       if (e.pointerType === 'touch') {
         const isPalm = e.width > palmMaxSize || e.height > palmMaxSize;
         const inCooldown = now - session.lastPenUpTime < palmCooldownMs;
@@ -234,7 +281,6 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
       return;
     }
 
-    // 进入手写 / 擦除模式
     session.activePenId = e.pointerId;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -244,7 +290,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
     e.preventDefault();
     e.stopPropagation();
 
-    const samples = sampleCoalescedLogicPoints(e);
+    const samples = sampleCoalescedLogicPoints(e, true);
     if (samples.length === 0) return;
 
     if (drawTool === 'eraser') {
@@ -256,7 +302,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
 
     isLocalDrawingRef.current = true;
     activeStrokePointsRef.current = samples;
-    setDraftPoints([...samples]);
+    flushDraftPathFrame();
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -264,7 +310,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
     if (session.activePenId !== e.pointerId) return;
 
     e.preventDefault();
-    const samples = sampleCoalescedLogicPoints(e);
+    const samples = sampleCoalescedLogicPoints(e, false);
     if (samples.length === 0) return;
 
     if (isLocalErasingRef.current) {
@@ -273,8 +319,8 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
     }
 
     if (isLocalDrawingRef.current) {
-      activeStrokePointsRef.current = [...activeStrokePointsRef.current, ...samples];
-      setDraftPoints([...activeStrokePointsRef.current]);
+      activeStrokePointsRef.current.push(...samples);
+      scheduleDraftPathFrame();
     }
   };
 
@@ -296,6 +342,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
     const session = penSessionRef.current;
     session.suppressedTouchIds.delete(e.pointerId);
     if (session.activePenId === e.pointerId) {
+      cachedRectRef.current = null;
       finishActiveStroke(e.pointerId, e.currentTarget);
     }
   };
@@ -303,7 +350,6 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
   const handleClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
     const session = penSessionRef.current;
     const now = performance.now();
-    // 刚结束书写/冷却期/刚发生过手掌拦截，防止触发底层单词弹窗
     if (
       session.activePenId !== null ||
       now - session.lastPenUpTime < palmCooldownMs ||
@@ -331,7 +377,7 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
     >
       {children}
 
-      {/* 段落级矢量手写层：默认 pointer-events: none，不阻塞正常滚动与指点查词 */}
+      {/* 段落级矢量手写层：历史笔画缓存 + 原生 DOM rAF 草稿双层隔离 */}
       <svg
         className={`ink-layer absolute inset-0 w-full h-full pointer-events-none select-none overflow-visible transition-opacity duration-150 ${
           showInk ? 'opacity-100' : 'opacity-0'
@@ -342,43 +388,36 @@ export const ParagraphInkLayer: React.FC<ParagraphInkLayerProps> = ({
         preserveAspectRatio="none"
         aria-hidden="true"
       >
-        {/* 1. 先绘制荧光笔底色（不遮挡钢笔字迹） */}
-        {renderedStrokes
-          .filter(({ stroke }) => stroke.tool === 'highlighter')
-          .map(({ stroke, d }) => (
-            <path
-              key={stroke.id}
-              d={d}
-              fill={stroke.color}
-              style={{
-                mixBlendMode: highlighterBlend,
-                opacity: 0.35,
-              }}
-            />
-          ))}
-
-        {/* 2. 正在书写的荧光笔草稿 */}
-        {draftPathData && drawTool === 'highlighter' && (
+        {highlighterPaths.map((p) => (
           <path
-            d={draftPathData}
-            fill={highlighterColor}
+            key={p.id}
+            d={p.d}
+            fill={p.color}
             style={{
               mixBlendMode: highlighterBlend,
               opacity: 0.35,
             }}
           />
-        )}
+        ))}
 
-        {/* 3. 再绘制钢笔笔迹 */}
-        {renderedStrokes
-          .filter(({ stroke }) => stroke.tool === 'pen')
-          .map(({ stroke, d }) => (
-            <path key={stroke.id} d={d} fill={stroke.color} />
-          ))}
+        <path
+          ref={draftHighlighterRef}
+          d=""
+          fill={highlighterColor}
+          style={{
+            mixBlendMode: highlighterBlend,
+            opacity: 0.35,
+          }}
+        />
 
-        {/* 4. 正在书写的钢笔草稿 */}
-        {draftPathData && drawTool === 'pen' && <path d={draftPathData} fill={penColor} />}
+        {penPaths.map((p) => (
+          <path key={p.id} d={p.d} fill={p.color} />
+        ))}
+
+        <path ref={draftPenRef} d="" fill={penColor} />
       </svg>
     </div>
   );
-};
+});
+
+ParagraphInkLayer.displayName = 'ParagraphInkLayer';

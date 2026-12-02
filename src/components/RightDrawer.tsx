@@ -1,10 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookMarked,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   ClipboardCheck,
+  Loader2,
+  MapPin,
   RotateCcw,
   Sparkles,
   XCircle,
@@ -36,6 +38,11 @@ interface RightDrawerProps {
   onChangeReason: (questionId: string, reason: string) => void;
   onSubmitPaper: () => void;
   onResetPaper: () => void;
+  focusedQuestion?: { id: string; nonce: number } | null;
+  onJumpToPara?: (paraId: string, quote?: string) => void;
+  onBindQuestionPara?: (questionId: string, paraId: string | undefined) => void;
+  enrichingAi?: boolean;
+  onTriggerAiEnrich?: () => void;
   // 同义替换
   synonymsLoading: boolean;
   synonymsError: string | null;
@@ -67,10 +74,16 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
   isLandscape,
   activeTab,
   onChangeTab,
+  // 答题卡交互 & 双向定位
   onSelectAnswer,
   onChangeReason,
   onSubmitPaper,
   onResetPaper,
+  focusedQuestion,
+  onJumpToPara,
+  onBindQuestionPara,
+  enrichingAi,
+  onTriggerAiEnrich,
   synonymsLoading,
   synonymsError,
   synonymsMissingKey,
@@ -93,6 +106,60 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
 }) => {
   // 竖屏半屏高度可切换：标准半屏(45dvh) / 扩展(68dvh)
   const [portraitTall, setPortraitTall] = useState(false);
+  const [activeSectionFilter, setActiveSectionFilter] = useState<string>('all');
+  const [flashedQuestionId, setFlashedQuestionId] = useState<string | null>(null);
+  const answerScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setActiveSectionFilter('all');
+  }, [paper.id]);
+
+  useEffect(() => {
+    if (!focusedQuestion) return;
+    setActiveSectionFilter('all');
+    const timer = window.setTimeout(() => {
+      const container = answerScrollRef.current;
+      if (!container) return;
+      const el = container.querySelector(`[data-question-card-id="${focusedQuestion.id}"]`);
+      if (el instanceof HTMLElement) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      setFlashedQuestionId(focusedQuestion.id);
+    }, 60);
+    const clearTimer = window.setTimeout(() => {
+      setFlashedQuestionId((prev) => (prev === focusedQuestion.id ? null : prev));
+    }, 2300);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [focusedQuestion]);
+
+  const sections = useMemo(() => {
+    if (paper.sections && paper.sections.length > 1) return paper.sections;
+    return [];
+  }, [paper.sections]);
+
+  const sectionTitleMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const sec of paper.sections ?? []) {
+      map.set(sec.id, sec.title);
+    }
+    return map;
+  }, [paper.sections]);
+
+  const visibleQuestions = useMemo(() => {
+    if (activeSectionFilter === 'all' || sections.length === 0) return paper.questions;
+    const sec = sections.find((s) => s.id === activeSectionFilter);
+    if (!sec) return paper.questions;
+    const numSet = new Set(sec.questionNumbers);
+    return paper.questions.filter(
+      (q) => q.sectionId === activeSectionFilter || numSet.has(q.number)
+    );
+  }, [paper.questions, activeSectionFilter, sections]);
+
+  const hasMissingAnswers =
+    paper.questions.length > 0 && paper.questions.some((q) => !q.answer?.trim());
 
   const isNight = paperTheme === 'night';
   const isBankedCloze = paper.paperType === 'banked_cloze';
@@ -201,7 +268,7 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
       {activeTab === 'answer' && (
         <>
           <div
-            className={`px-4 py-3 border-b ${
+            className={`px-4 py-3 border-b space-y-2.5 ${
               isNight ? 'border-slate-800' : 'border-slate-100'
             }`}
           >
@@ -257,24 +324,102 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
                 </div>
               </div>
             )}
+
+            {/* 多篇合卷时：短文题组快速筛选 + 联动滚动左栏短文 */}
+            {sections.length > 1 && (
+              <div className="flex items-center gap-1.5 overflow-x-auto thin-scrollbar pb-0.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveSectionFilter('all')}
+                  className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                    activeSectionFilter === 'all'
+                      ? 'bg-sky-600 text-white border-sky-600'
+                      : isNight
+                      ? 'border-slate-700 bg-slate-800 text-slate-300'
+                      : 'border-slate-200 bg-white text-slate-600'
+                  }`}
+                >
+                  全部 ({paper.questions.length})
+                </button>
+                {sections.map((sec) => (
+                  <button
+                    key={sec.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveSectionFilter(sec.id);
+                      if (sec.paraIds[0]) {
+                        onJumpToPara?.(sec.paraIds[0]);
+                      }
+                    }}
+                    className={`shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
+                      activeSectionFilter === sec.id
+                        ? 'bg-sky-600 text-white border-sky-600'
+                        : isNight
+                        ? 'border-slate-700 bg-slate-800 text-slate-300 hover:border-sky-500'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-sky-400'
+                    }`}
+                  >
+                    {sec.title} ({sec.questionNumbers.length})
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* 本地秒开导入尚无标准答案时：提示 AI 补全答案与段落定位 */}
+            {(enrichingAi || hasMissingAnswers) && onTriggerAiEnrich && (
+              <button
+                type="button"
+                disabled={enrichingAi}
+                onClick={onTriggerAiEnrich}
+                className={`w-full py-1.5 px-3 rounded-xl border text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors ${
+                  isNight
+                    ? 'border-indigo-700/80 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/60'
+                    : 'border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                }`}
+              >
+                {enrichingAi ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>AI 正在生成标准答案、定位段落与搭配...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>✨ AI 一键补全答案、中文解析与精准段落定位</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
 
-          <div className="flex-1 overflow-y-auto thin-scrollbar p-4 space-y-4">
-            {paper.questions.length === 0 ? (
+          <div
+            ref={answerScrollRef}
+            className="flex-1 overflow-y-auto thin-scrollbar p-4 space-y-4"
+          >
+            {visibleQuestions.length === 0 ? (
               <div className="py-10 text-center text-xs opacity-65">
                 本篇暂未附带选择题，可直接在纸面手写批注与精读拆解。
               </div>
             ) : (
-              paper.questions.map((q) => (
+              visibleQuestions.map((q) => (
                 <QuestionCard
                   key={q.id}
                   question={q}
+                  sectionTitle={
+                    sections.length > 1 && q.sectionId
+                      ? sectionTitleMap.get(q.sectionId)
+                      : undefined
+                  }
+                  paragraphsCount={paper.paragraphs.length}
+                  isFlashed={flashedQuestionId === q.id}
                   isBankedCloze={isBankedCloze}
                   submitted={Boolean(paper.submitted)}
                   isNight={isNight}
                   subCardCls={subCardCls}
                   onSelectAnswer={onSelectAnswer}
                   onChangeReason={onChangeReason}
+                  onJumpToPara={onJumpToPara}
+                  onBindQuestionPara={onBindQuestionPara}
                 />
               ))
             )}
@@ -348,28 +493,105 @@ export const RightDrawer: React.FC<RightDrawerProps> = ({
 
 interface QuestionCardProps {
   question: ExamQuestion;
+  sectionTitle?: string;
+  paragraphsCount: number;
+  isFlashed: boolean;
   isBankedCloze: boolean;
   submitted: boolean;
   isNight: boolean;
   subCardCls: string;
   onSelectAnswer: (questionId: string, choice: string) => void;
   onChangeReason: (questionId: string, reason: string) => void;
+  onJumpToPara?: (paraId: string, quote?: string) => void;
+  onBindQuestionPara?: (questionId: string, paraId: string | undefined) => void;
 }
 
 const QuestionCard: React.FC<QuestionCardProps> = ({
   question,
+  sectionTitle,
+  paragraphsCount,
+  isFlashed,
   isBankedCloze,
   submitted,
   isNight,
   subCardCls,
   onSelectAnswer,
   onChangeReason,
+  onJumpToPara,
+  onBindQuestionPara,
 }) => {
+  const hasTrueAnswer = Boolean(question.answer?.trim());
   const isCorrect =
-    submitted && question.userChoice?.toUpperCase() === question.answer.toUpperCase();
+    submitted &&
+    hasTrueAnswer &&
+    question.userChoice?.toUpperCase() === question.answer.toUpperCase();
+  const isWrong = submitted && hasTrueAnswer && !isCorrect;
 
   return (
-    <div className={`rounded-2xl border p-3.5 transition-colors ${subCardCls}`}>
+    <div
+      data-question-card-id={question.id}
+      className={`rounded-2xl border p-3.5 transition-all ${subCardCls} ${
+        isFlashed ? 'ring-2 ring-sky-500 shadow-md' : ''
+      }`}
+    >
+      {/* 所属短文分区 + 题号 <-> 原文段落 双向定位条 */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 mb-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {sectionTitle && (
+            <span className="px-2 py-0.5 rounded-md bg-slate-500/15 text-[10px] font-semibold opacity-80">
+              {sectionTitle}
+            </span>
+          )}
+          {question.paraId && (
+            <button
+              type="button"
+              onClick={() => onJumpToPara?.(question.paraId!, question.evidenceQuote)}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold border transition-colors ${
+                question.paraMatchSource === 'manual'
+                  ? 'border-emerald-400/70 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : question.paraMatchSource === 'ai'
+                  ? 'border-indigo-400/70 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300'
+                  : 'border-sky-400/70 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+              }`}
+              title="点击滚动左栏文章至对应段落"
+            >
+              <MapPin className="w-3 h-3" />
+              <span>定位 {question.paraId.toUpperCase()}</span>
+              <span className="text-[9px] opacity-75">
+                {question.paraMatchSource === 'manual'
+                  ? '手动'
+                  : question.paraMatchSource === 'ai'
+                  ? 'AI'
+                  : '预判'}
+              </span>
+            </button>
+          )}
+        </div>
+
+        {onBindQuestionPara && paragraphsCount > 0 && (
+          <select
+            value={question.paraId ?? ''}
+            onChange={(e) => onBindQuestionPara(question.id, e.target.value || undefined)}
+            aria-label={`修改第 ${question.number} 题关联段落`}
+            className={`px-2 py-0.5 rounded-md border text-[10px] font-medium outline-none cursor-pointer ${
+              isNight
+                ? 'border-slate-700 bg-slate-900 text-slate-300'
+                : 'border-slate-200 bg-white text-slate-600'
+            }`}
+          >
+            <option value="">归属段落：未绑定</option>
+            {Array.from({ length: paragraphsCount }, (_, idx) => {
+              const pid = `p${idx + 1}`;
+              return (
+                <option key={pid} value={pid}>
+                  对应 {pid.toUpperCase()}
+                </option>
+              );
+            })}
+          </select>
+        )}
+      </div>
+
       <div className="flex items-start justify-between gap-2 mb-2.5">
         <div className="text-sm font-semibold leading-snug">
           <span className="inline-flex items-center justify-center min-w-[26px] h-6 px-1.5 rounded-lg bg-sky-600/15 text-sky-600 dark:text-sky-400 text-xs font-bold mr-2">
@@ -377,19 +599,19 @@ const QuestionCard: React.FC<QuestionCardProps> = ({
           </span>
           {question.stem}
         </div>
-        {submitted && (
+        {submitted && hasTrueAnswer && (
           <span className="shrink-0 mt-0.5">
             {isCorrect ? (
               <CheckCircle2 className="w-5 h-5 text-emerald-500" />
-            ) : (
+            ) : isWrong ? (
               <XCircle className="w-5 h-5 text-rose-500" />
-            )}
+            ) : null}
           </span>
         )}
       </div>
 
-      {/* 选词填空（A-O 15 项）使用紧凑下拉/胶囊网格；仔细阅读（A-D）使用标准大触控选项 */}
-      {isBankedCloze && question.options.length > 4 ? (
+      {/* 选词填空 / 信息匹配（A-O 多项）使用紧凑下拉；仔细阅读（A-D）使用标准大触控选项 */}
+      {(isBankedCloze || question.options.length > 4) ? (
         <div className="space-y-2">
           <select
             disabled={submitted}
@@ -488,12 +710,26 @@ const QuestionCard: React.FC<QuestionCardProps> = ({
           }`}
         >
           <div className="font-semibold mb-1 flex items-center gap-1.5 text-amber-600 dark:text-amber-400">
-            <span>正确答案：{question.answer}</span>
-            {question.userChoice && (
-              <span className="opacity-75">· 你的选择：{question.userChoice}</span>
+            {hasTrueAnswer ? (
+              <>
+                <span>正确答案：{question.answer}</span>
+                {question.userChoice && (
+                  <span className="opacity-75">· 你的选择：{question.userChoice}</span>
+                )}
+              </>
+            ) : (
+              <span>
+                尚未录入标准答案
+                {question.userChoice ? ` · 你的选择：${question.userChoice}` : ''}
+              </span>
             )}
           </div>
-          <p>{question.explanation}</p>
+          <p>
+            {question.explanation ||
+              (hasTrueAnswer
+                ? '可结合上方对应原文段落与固定搭配复盘作答思路。'
+                : '可点击顶部「AI 一键补全答案与原文定位」自动生成标准答案与解析。')}
+          </p>
         </div>
       )}
     </div>
